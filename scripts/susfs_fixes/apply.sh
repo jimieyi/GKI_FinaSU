@@ -80,16 +80,59 @@ verify_finasu_native_susfs() {
     || { echo "::error::FinaSU setuid_hook.c 缺少三参数 ksu_handle_setresuid（上游结构可能已变化）" >&2; exit 1; }
 
   # my_* 符号已全局导出（6.6/6.12 主补丁在 security/selinux/{hooks,selinuxfs}.c 内联调用）
-  for SYM in my_write_context my_write_access my_setprocattr; do
-    grep -qE "^(ssize_t|int) $SYM\(" "$FINASU_KSU/feature/selinux_hide.c" \
-      || { echo "::error::FinaSU selinux_hide.c 未全局导出 $SYM（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
-  done
+  # my_write_context / my_write_access / my_setprocattr 是否需要全局导出，
+  # 取决于本次使用的 SUSFS 主补丁：2.4.0 起 SELinux hide 移入
+  # security/selinux，主补丁自带实现、不再调用驱动的 my_* 钩子（驱动里可以是
+  # static）。只有旧主补丁引用这些符号时才要求全局导出。
+  local SUSFS_PATCH_CHECK="$SUSFS4KSU/kernel_patches/50_add_susfs_in_gki-${ANDROID_VERSION}-${KERNEL_VERSION}.patch"
+  if [ -f "$SUSFS_PATCH_CHECK" ] \
+    && grep -qE 'my_(write_context|write_access|setprocattr)' "$SUSFS_PATCH_CHECK"; then
+    for SYM in my_write_context my_write_access my_setprocattr; do
+      grep -qE "^(ssize_t|int) $SYM\(" "$FINASU_KSU/feature/selinux_hide.c" \
+        || { echo "::error::FinaSU selinux_hide.c 未全局导出 $SYM（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
+    done
+  else
+    echo "SUSFS 主补丁不再引用 my_* 钩子，跳过全局导出校验（2.4.0+ 形态）"
+  fi
 
   # susfs_init() 由驱动 init 原生调用
   grep -q 'susfs_init();' "$FINASU_KSU/core/init.c" \
     || { echo "::error::FinaSU init.c 未调用 susfs_init()（上游结构可能已变化）" >&2; exit 1; }
 
   echo "FinaSU 原生 SUSFS 集成校验通过"
+}
+
+# FinaSU 4feabb58（2026-11-28）起通过 kallsyms 解析 selinux 内部符号，把
+# cap_capable / audit_log_n_untrustedstring / security_validate_transition
+# 保存到静态函数指针。这三个指针只在「驱动侧自行管理 SELinux hide」的分支
+# （!CONFIG_KSU_SUSFS）中使用；SUSFS 2.4.0 把 hide 移入 security/selinux 后，
+# 该分支不会被编译，clang 的 -Werror=unused-variable 会直接中断构建
+# （表现为 feature/selinux_hide.c: unused variable 'cap_capable_fn' 等）。
+# 标注 __maybe_unused：SUSFS 构建不再报错，非 SUSFS 构建仍然正常使用。
+fix_finasu_selinux_hide_unused() {
+  local HIDE="$KERNEL_ROOT/KernelSU/kernel/feature/selinux_hide.c"
+
+  [ -f "$HIDE" ] || return 0
+  # 仅在 FinaSU 引入 kallsyms 解析后（4feabb58+）才存在这些声明
+  grep -q 'find_kernel_symbol_exact("cap_capable")' "$HIDE" || return 0
+
+  local patched=0
+  if grep -q '^static int (\*cap_capable_fn)' "$HIDE"; then
+    sed -i 's/^static int (\*cap_capable_fn)/static __maybe_unused int (*cap_capable_fn)/' "$HIDE"
+    patched=1
+  fi
+  if grep -q '^static void (\*audit_log_n_untrustedstring_fn)' "$HIDE"; then
+    sed -i 's/^static void (\*audit_log_n_untrustedstring_fn)/static __maybe_unused void (*audit_log_n_untrustedstring_fn)/' "$HIDE"
+    patched=1
+  fi
+  if grep -q '^static int (\*security_validate_transition_fn)' "$HIDE"; then
+    sed -i 's/^static int (\*security_validate_transition_fn)/static __maybe_unused int (*security_validate_transition_fn)/' "$HIDE"
+    patched=1
+  fi
+
+  if [ "$patched" = 1 ]; then
+    echo "已为 FinaSU feature/selinux_hide.c 的 kallsyms 符号指针标注 __maybe_unused"
+  fi
 }
 
 case "$KSU_VARIANT" in
@@ -99,6 +142,7 @@ case "$KSU_VARIANT" in
   "FinaSU")
     echo "FinaSU 使用树内原生 SUSFS 集成（驱动侧不打补丁，形态同 SukiSU-Nova/BakaSU）"
     verify_finasu_native_susfs
+    fix_finasu_selinux_hide_unused
     ;;
 esac
 
@@ -282,11 +326,187 @@ if [[ "$ANDROID_VERSION" == "android16" && "$KERNEL_VERSION" == "6.12" ]]; then
   normalize_exec_include_hunk
 fi
 
+# 5.10.275+ / 5.15.226+ LTS 在 vfs_statx() 的 vfs_getattr() 后新增了
+# `if (error) goto out_path;`，导致 SUSFS 主补丁中 vfs_statx() 的整段 hunk
+# 上下文失配被拒，进而让前一个 hunk 声明的 `fname` 触发 -Werror,-Wunused-variable，
+# 同时丢失 ksu_handle_stat 与 SUS_KSTAT 逻辑。按源码实际内容补齐该上下文行并重算 hunk 行数。
+normalize_stat_vfs_statx_hunk() {
+  python3 - "$SUSFS_PATCH" <<'PYEOF'
+import re
+import sys
+
+patch_path = sys.argv[1]
+try:
+    src = open("fs/stat.c", encoding="utf-8", errors="surrogateescape").read()
+except OSError:
+    raise SystemExit(0)
+
+m_src = re.search(
+    r"\terror = vfs_getattr\(&path, stat, request_mask, flags\);\n"
+    r"((?:[ \t]*\n|\tif \(error\)\n\t\tgoto [A-Za-z0-9_]+;\n)+)"
+    r"\tstat->mnt_id = real_mount\(path\.mnt\)->mnt_id;\n",
+    src,
+)
+if not m_src or "if (error)" not in m_src.group(1):
+    print("fs/stat.c vfs_statx 不含 vfs_getattr 错误早退，补丁无需归一化")
+    raise SystemExit(0)
+
+ctx_lines = [" " + l for l in m_src.group(1).splitlines()]
+
+with open(patch_path, encoding="utf-8", errors="surrogateescape") as f:
+    lines = f.read().splitlines()
+
+hdr = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+out = []
+cur_file = None
+updated = 0
+i = 0
+
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("+++ b/"):
+        cur_file = line[6:].split("\t")[0].strip()
+        out.append(line)
+        i += 1
+        continue
+
+    m = hdr.match(line)
+    if not m:
+        out.append(line)
+        i += 1
+        continue
+
+    j = i + 1
+    body = []
+    while j < len(lines) and not lines[j].startswith(("@@", "diff --git")):
+        body.append(lines[j])
+        j += 1
+
+    if cur_file == "fs/stat.c":
+        getattr_idx = next(
+            (k for k, l in enumerate(body)
+             if l == " \terror = vfs_getattr(&path, stat, request_mask, flags);"),
+            None,
+        )
+        mnt_idx = next(
+            (k for k, l in enumerate(body)
+             if l == " \tstat->mnt_id = real_mount(path.mnt)->mnt_id;"),
+            None,
+        )
+        if getattr_idx is not None and mnt_idx is not None and getattr_idx < mnt_idx:
+            between = body[getattr_idx + 1 : mnt_idx]
+            if not any(l[:1] == " " and "if (error)" in l for l in between):
+                k = getattr_idx + 1
+                while k < mnt_idx and body[k][:1] == " " and body[k][1:].strip() == "":
+                    k += 1
+                new_body = body[: getattr_idx + 1] + ctx_lines + body[k:]
+                old_cnt = sum(1 for l in new_body if l[:1] in (" ", "-"))
+                new_cnt = sum(1 for l in new_body if l[:1] in (" ", "+"))
+                tail = line[m.end() :]
+                line = "@@ -%s,%d +%s,%d @@%s" % (m.group(1), old_cnt, m.group(3), new_cnt, tail)
+                body = new_body
+                updated += 1
+
+    out.append(line)
+    out.extend(body)
+    i = j
+
+if updated:
+    with open(patch_path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+    print("fs/stat.c vfs_statx 补丁上下文已归一化（补入 %d 行 vfs_getattr 错误检查上下文）" % len(ctx_lines))
+else:
+    print("fs/stat.c vfs_statx 补丁上下文无需归一化")
+PYEOF
+}
+
 # 上游 rebase 到 5.15.211 后，susfs_def.h 的插入 hunk 把 trace/hooks 头文件
 # 当成了上下文：5.15.74~194 源码没有这些行，hunk 会整段被拒，最终因
 # SUSFS_IS_INODE_* 隐式声明在 clang -Werror 处中断。按源码实际内容归一化补丁副本。
 echo "归一化 SUSFS 头文件上下文"
 python3 "$SCRIPT_DIR/normalize_trace_ctx.py" "$SUSFS_PATCH"
+
+echo "归一化 fs/stat.c vfs_statx 上下文"
+normalize_stat_vfs_statx_hunk
+
+# 旧版 android14-6.1（如 6.1.25）的 scripts/kallsyms.c 尚未合入 AOSP 的 --lto-clang，
+# 导致 SUSFS 6.1 主补丁中 usage() 与 long_options[] 两个 hunk 上下文失配被拒，
+# 进而缺失 ksu_susfs_symbol_hide 声明与 --ksu-susfs-symbol-hide 选项。
+normalize_kallsyms_lto_hunks() {
+  python3 - "$SUSFS_PATCH" <<'PYEOF'
+import re
+import sys
+
+patch_path = sys.argv[1]
+try:
+    src = open("scripts/kallsyms.c", encoding="utf-8", errors="surrogateescape").read()
+except OSError:
+    raise SystemExit(0)
+
+if "--lto-clang" in src:
+    raise SystemExit(0)
+
+with open(patch_path, encoding="utf-8", errors="surrogateescape") as f:
+    lines = f.read().splitlines()
+
+hdr = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+out = []
+cur_file = None
+updated = 0
+i = 0
+
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("+++ b/"):
+        cur_file = line[6:].split("\t")[0].strip()
+        out.append(line)
+        i += 1
+        continue
+
+    m = hdr.match(line)
+    if not m:
+        out.append(line)
+        i += 1
+        continue
+
+    j = i + 1
+    body = []
+    while j < len(lines) and not lines[j].startswith(("@@", "diff --git")):
+        body.append(lines[j])
+        j += 1
+
+    if cur_file == "scripts/kallsyms.c":
+        new_body = []
+        changed = False
+        for l in body:
+            if l[:1] == " " and '"lto-clang"' in l:
+                changed = True
+                continue
+            if "[--base-relative] [--lto-clang]" in l:
+                new_body.append(l.replace("[--base-relative] [--lto-clang]", "[--base-relative]"))
+                changed = True
+                continue
+            new_body.append(l)
+        if changed:
+            old_cnt = sum(1 for l in new_body if l[:1] in (" ", "-"))
+            new_cnt = sum(1 for l in new_body if l[:1] in (" ", "+"))
+            tail = line[m.end() :]
+            line = "@@ -%s,%d +%s,%d @@%s" % (m.group(1), old_cnt, m.group(3), new_cnt, tail)
+            body = new_body
+            updated += 1
+
+    out.append(line)
+    out.extend(body)
+    i = j
+
+if updated:
+    with open(patch_path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+    print("scripts/kallsyms.c 补丁上下文已归一化（移除 %d 个 hunk 中的 --lto-clang 上下文）" % updated)
+PYEOF
+}
+
+normalize_kallsyms_lto_hunks
 
 patch -p1 < "$SUSFS_PATCH" || true
 
@@ -574,6 +794,8 @@ if [[ -f fs/proc/task_mmu.c.rej ]] \
       | grep -qF 'SUSFS_IS_INODE_SUS_MAP'; then
     echo "为 show_smaps_rollup 手工补入 SUS_MAP 跳过逻辑（6.12.69+ 上下文漂移）"
     python3 - <<'PYEOF'
+import re
+
 p = "fs/proc/task_mmu.c"
 s = open(p, encoding="utf-8", errors="surrogateescape").read()
 start = s.find("static int show_smaps_rollup(struct seq_file *m, void *v)")
@@ -582,25 +804,26 @@ if start < 0 or end < 0:
     print("::error::fs/proc/task_mmu.c: 未找到 show_smaps_rollup")
     raise SystemExit(1)
 body = s[start:end]
-needle = "\tdo {\n\t\tsmap_gather_stats(vma, &mss, 0);\n"
-insert = (
-    "\tdo {\n"
-    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-    "\t\t/* SUS_MAP 标记的 VMA 整体跳过，避免 rollup 中泄露 */\n"
-    "\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {\n"
-    "\t\t\tlast_vma_end = vma->vm_end;\n"
-    "\t\t\tcontinue;\n"
-    "\t\t}\n"
-    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-    "\t\tsmap_gather_stats(vma, &mss, 0);\n"
-)
+matches = list(re.finditer(r"\tdo \{\n(\t\tsmap_gather_stats\([^;\n]+\);\n)", body))
 if "SUSFS_IS_INODE_SUS_MAP" in body:
     print("show_smaps_rollup 已含 SUS_MAP 检查，跳过")
-elif body.count(needle) != 1:
+elif len(matches) != 1:
     print("::error::show_smaps_rollup 循环入口形态不是预期，跳过")
     raise SystemExit(1)
 else:
-    s = s[:start] + body.replace(needle, insert, 1) + s[end:]
+    m = matches[0]
+    insert = (
+        "\tdo {\n"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        "\t\t/* SUS_MAP 标记的 VMA 整体跳过，避免 rollup 中泄露 */\n"
+        "\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {\n"
+        "\t\t\tlast_vma_end = vma->vm_end;\n"
+        "\t\t\tcontinue;\n"
+        "\t\t}\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        + m.group(1)
+    )
+    s = s[:start] + body[:m.start()] + insert + body[m.end():] + s[end:]
     open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
     print("show_smaps_rollup: 已补入 SUS_MAP 跳过逻辑")
 PYEOF
@@ -650,6 +873,88 @@ if [[ -f fs/statfs.c ]] && grep -qF 'susfs_sus_kstat_spoof_vfs_statfs(' fs/statf
   && ! grep -qF 'susfs_sus_kstat_spoof_vfs_statfs(' "$SUSFS_DEF_H"; then
   echo "将 susfs_sus_kstat_spoof_vfs_statfs 声明补入 include/linux/susfs_def.h"
   sed -i '/^#endif \/\/ #ifndef KSU_SUSFS_DEF_H$/i struct inode;\nstruct kstatfs;\nextern int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, bool *is_fuse);' "$SUSFS_DEF_H"
+fi
+
+# 上游 2026-12-05 将 KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS 重构到 scripts/kallsyms.c 编译期剔除，
+# 存在两处问题：
+# 1) 6.6 / 6.12 上游内核已移除 is_ignored_symbol() 内的 ignored_symbols 与指针变量 p，
+#    SUSFS 主补丁直接写入 `for (p = ksu_susfs_prefixes; *p; p++)` 导致未声明标识符编译失败；
+# 2) ksu_susfs_prefixes[] 含单字符符号名 "g"，裸前缀匹配 !strncmp(name, *p, strlen(*p))
+#    会在全版本内核（5.10~6.12）把所有 g 开头内核符号（如 getname_flags）从 kallsyms 误剔。
+# 仅在 is_ignored_symbol() 前文未声明 p 时于块内补声明（避免与 5.10/5.15/6.1 及上游后续修复
+# 冲突），并改为按符号边界（精确名、.llvm/.cfi/$ 后缀及显式下划线前缀）匹配。
+if [[ -f scripts/kallsyms.c ]] && grep -qF 'ksu_susfs_prefixes' scripts/kallsyms.c; then
+  python3 - <<'PYEOF'
+import re
+import sys
+
+path = "scripts/kallsyms.c"
+src = open(path, encoding="utf-8", errors="surrogateescape").read()
+
+start = src.find("static bool is_ignored_symbol(")
+if start < 0:
+    print("::error::scripts/kallsyms.c: 未找到 is_ignored_symbol()")
+    sys.exit(1)
+end = src.find("\n}\n", start)
+if end < 0:
+    print("::error::scripts/kallsyms.c: 未找到 is_ignored_symbol() 结束位置")
+    sys.exit(1)
+
+body = src[start:end]
+if "(*p)[len - 1] == '_'" in body:
+    print("scripts/kallsyms.c: is_ignored_symbol() 已完成 SUSFS 符号隐藏修复，跳过")
+    sys.exit(0)
+
+pat = re.compile(
+    r"(?P<indent>[ \t]*)if\s*\(\s*ksu_susfs_symbol_hide\s*\)\s*(?:"
+    r"for\s*\(\s*(?:const\s+char\s*\*\s*const\s*\*)?p\s*=\s*ksu_susfs_prefixes\s*;\s*\*p\s*;\s*p\+\+\s*\)\s*"
+    r"if\s*\(\s*!strncmp\s*\(\s*name\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)\s*\)\s*"
+    r"return\s+true\s*;"
+    r"|"
+    r"\{\s*(?:const\s+char\s*\*\s*const\s*\*p\s*;\s*)?"
+    r"for\s*\(\s*(?:const\s+char\s*\*\s*const\s*\*)?p\s*=\s*ksu_susfs_prefixes\s*;\s*\*p\s*;\s*p\+\+\s*\)\s*(?:"
+    r"if\s*\(\s*!strncmp\s*\(\s*name\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)\s*\)\s*"
+    r"return\s+true\s*;"
+    r"|"
+    r"\{\s*if\s*\(\s*!strncmp\s*\(\s*name\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)\s*\)\s*"
+    r"return\s+true\s*;\s*\}"
+    r")\s*\}"
+    r")"
+)
+
+m = pat.search(body)
+if not m:
+    has_any_p = bool(re.search(r"\bchar\s*\*\s*(?:const\s+)?\*p\b", body))
+    if not has_any_p and "for (p = ksu_susfs_prefixes" in body:
+        print("::error::scripts/kallsyms.c: is_ignored_symbol() 缺少变量 p 且循环形态已变化")
+        sys.exit(1)
+    print("scripts/kallsyms.c: ksu_susfs_symbol_hide 循环形态已更新，跳过改写")
+    sys.exit(0)
+
+has_outer_p = bool(re.search(r"\bchar\s*\*\s*(?:const\s+)?\*p\s*;", body[: m.start()]))
+ind = m.group("indent")
+decl = "" if has_outer_p else f"{ind}\tconst char * const *p;\n"
+replacement = (
+    f"{ind}if (ksu_susfs_symbol_hide) {{\n"
+    f"{decl}"
+    f"{ind}\tfor (p = ksu_susfs_prefixes; *p; p++) {{\n"
+    f"{ind}\t\tsize_t len = strlen(*p);\n"
+    f"{ind}\t\tif (len > 0 && !strncmp(name, *p, len) &&\n"
+    f"{ind}\t\t    ((*p)[len - 1] == '_' || name[len] == '\\0' ||\n"
+    f"{ind}\t\t     name[len] == '.' || name[len] == '$'))\n"
+    f"{ind}\t\t\treturn true;\n"
+    f"{ind}\t}}\n"
+    f"{ind}}}"
+)
+
+new_body = body[: m.start()] + replacement + body[m.end() :]
+new_src = src[:start] + new_body + src[end:]
+with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+    f.write(new_src)
+
+mode = "复用外层 p" if has_outer_p else "补入块内 p 声明"
+print(f"scripts/kallsyms.c: 已修复 SUSFS 符号隐藏循环（{mode}，启用边界匹配）")
+PYEOF
 fi
 
 # 在编译前报告 SUSFS 主补丁产生的冲突文件，上游自带的已提交 .rej 不计入
